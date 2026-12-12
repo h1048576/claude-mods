@@ -16,10 +16,13 @@ const points = (value: unknown): number | undefined => {
   return Number.isFinite(number) ? number : undefined
 }
 
+let dateFormatter: Intl.DateTimeFormat | undefined
+
 const today = () => {
-  const parts = new Intl.DateTimeFormat('en-US', {
+  dateFormatter ??= new Intl.DateTimeFormat('en-US', {
     timeZone: 'Asia/Taipei', year: 'numeric', month: '2-digit', day: '2-digit',
-  }).formatToParts(new Date())
+  })
+  const parts = dateFormatter.formatToParts(new Date())
   const part = (type: string) => parts.find((value) => value.type === type)?.value
   return `${part('year')}-${part('month')}-${part('day')}`
 }

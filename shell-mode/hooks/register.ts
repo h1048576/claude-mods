@@ -1,5 +1,5 @@
 import type { EngineInterface, Register } from 'claude-code'
-import { lineLength, OUTPUT_LIMIT, OUTPUT_LINE_LIMIT, parseOutput, renderOutput, serializeOutput } from './output'
+import { lineLength, OUTPUT_LIMIT, OUTPUT_LINE_LIMIT, RUN_LIMIT, parseOutput, renderOutput, serializeOutput } from './output'
 import type { OutputLine } from './output'
 
 // 只在当前会话内保持模式和目录，重载后回到正常对话。
@@ -13,6 +13,7 @@ let generation = 0
 let columns = 80
 let skipCloseArchive = false
 let pendingArchive = ''
+let lastArchive: { text: string; lines: OutputLine[] } | undefined
 
 const PANE_ID = 'shell-console'
 const INPUT_KEY = 'shell-command'
@@ -46,15 +47,26 @@ const readArchive = async ($: EngineInterface, reference: string) => {
 // 控制台用 Text 保留换行，不经过附带插件名前缀的 ui.log。
 // 同时限制单次输出和整个控制台的历史，避免连续执行后无限增长。
 const trimHistory = () => {
-  let length = history.reduce((total, line) => total + lineLength(line), 0) + Math.max(0, history.length - 1)
-  let runs = history.reduce((total, line) => total + line.length, 0)
-  while (history.length > OUTPUT_LINE_LIMIT || length > OUTPUT_LIMIT || runs > 4_000) {
-    const oldest = history.shift()
-    if (oldest !== undefined) {
-      length -= lineLength(oldest) + (history.length > 0 ? 1 : 0)
-      runs -= oldest.length
-    }
+  let length = 0
+  let runs = 0
+  let start = history.length
+  while (start > 0 && history.length - start < OUTPUT_LINE_LIMIT) {
+    const line = history[start - 1]!
+    length += lineLength(line) + (start === history.length ? 0 : 1)
+    runs += line.length
+    if (length > OUTPUT_LIMIT || runs > RUN_LIMIT) break
+    start--
   }
+  if (start > 0) history = history.slice(start)
+}
+
+const trimOutputEnd = (text: string) => {
+  let end = text.length
+  while (text[end - 1] === '\n') {
+    end--
+    if (text[end - 1] === '\r') end--
+  }
+  return text.slice(0, end)
 }
 
 const appendOutput = (text: string) => {
@@ -169,7 +181,7 @@ const executeCommand = async ($: EngineInterface, command: string) => {
     }
     const output = [result.stdout, stderr]
       .filter(Boolean)
-      .map(text => text.replace(/(?:\r?\n)+$/, ''))
+      .map(trimOutputEnd)
       .join('\n')
     const truncated = output !== '' && appendOutput(output)
     if (truncated || result.isStdoutTruncated || result.isStderrTruncated) {
@@ -192,6 +204,7 @@ const executeCommand = async ($: EngineInterface, command: string) => {
 
 export const register: Register = (on) => {
   on('session.start', async ($, e, next) => {
+    lastArchive = undefined
     resetShell()
     await exitShell($, false)
     cwd = e.cwd
@@ -268,8 +281,11 @@ export const register: Register = (on) => {
     try {
       const text = await readArchive($, e.props.text)
       if (text === undefined) return next(e)
+      // 仍逐次读取文件以感知外部修改，只复用最近一次相同内容的解析结果。
+      if (lastArchive?.text === text) return renderOutput($.ui.resolve(e), lastArchive.lines)
       const lines = parseOutput(text).lines
       lines.push([])
+      if (text.length <= OUTPUT_LIMIT * 8) lastArchive = { text, lines }
       return renderOutput($.ui.resolve(e), lines)
     } catch {
       return $.ui.resolve(e).Text({ children: 'Shell 历史记录无法读取，请检查本地存档是否仍然存在。', dimColor: true })
@@ -356,6 +372,7 @@ export const register: Register = (on) => {
   })
 
   on('session.end', async ($, e, next) => {
+    lastArchive = undefined
     await exitShell($, false)
     return next(e)
   })

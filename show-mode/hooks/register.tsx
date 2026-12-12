@@ -50,8 +50,10 @@ const parseMode = (text: string): ShowMode | null => {
 type DiffEntry = Omit<StoredDiff, 'id' | 'at'>
 type Hunk = ToolResultOf<'Write'>['structuredPatch'][number]
 
-const diffHeaders = (filePath: string, created: boolean) =>
-  `--- ${created ? '/dev/null' : JSON.stringify(filePath)}\n+++ ${JSON.stringify(filePath)}\n`
+const diffHeaders = (filePath: string, created: boolean) => {
+  const path = JSON.stringify(filePath)
+  return `--- ${created ? '/dev/null' : path}\n+++ ${path}\n`
+}
 
 const formatPatch = (filePath: string, created: boolean, hunks: readonly Hunk[]) =>
   diffHeaders(filePath, created) + hunks.map((hunk) =>
@@ -60,28 +62,22 @@ const formatPatch = (filePath: string, created: boolean, hunks: readonly Hunk[])
 
 // 引擎未返回 hunk、但提供了完整前后内容时，生成完整文件替换 diff。
 // 不依赖 Git，因此新文件、未暂存文件和非 Git 目录均可回看。
-const contentLines = (content: string) => {
-  if (content === '') return []
-  const lines = content.split('\n')
-  if (content.endsWith('\n')) lines.pop()
-  return lines
+const diffSide = (content: string, prefix: string) => {
+  if (content === '') return { range: '0,0', body: '' }
+  const terminated = content.endsWith('\n')
+  const text = terminated ? content.slice(0, -1) : content
+  let count = 1
+  for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) count++
+  const body = prefix + text.replaceAll('\n', '\n' + prefix) + '\n'
+  return { range: `1,${count}`, body: terminated ? body : body + '\\ No newline at end of file\n' }
 }
 
 const fullDiff = (filePath: string, created: boolean, before: string, after: string) => {
-  const oldLines = contentLines(before)
-  const newLines = contentLines(after)
-  const removed = oldLines.map((line) => `-${line}`)
-  const added = newLines.map((line) => `+${line}`)
-  if (before !== '' && !before.endsWith('\n')) removed.push('\\ No newline at end of file')
-  if (after !== '' && !after.endsWith('\n')) added.push('\\ No newline at end of file')
-  if (oldLines.length === 0 && newLines.length === 0) return diffHeaders(filePath, created)
-  return formatPatch(filePath, created, [{
-    oldStart: oldLines.length === 0 ? 0 : 1,
-    oldLines: oldLines.length,
-    newStart: newLines.length === 0 ? 0 : 1,
-    newLines: newLines.length,
-    lines: [...removed, ...added],
-  }])
+  const headers = diffHeaders(filePath, created)
+  if (before === '' && after === '') return headers
+  const oldSide = diffSide(before, '-')
+  const newSide = diffSide(after, '+')
+  return headers + `@@ -${oldSide.range} +${newSide.range} @@\n` + oldSide.body + newSide.body
 }
 
 const collectDiffs = (tool: string, output: unknown): DiffEntry[] => {
@@ -93,20 +89,21 @@ const collectDiffs = (tool: string, output: unknown): DiffEntry[] => {
     if (result.staged || typeof result.filePath !== 'string') return []
     const write = 'content' in result ? result : undefined
     const created = write?.type === 'create'
+    const hunks = result.structuredPatch
+    if (Array.isArray(hunks) && hunks.length > 0) {
+      const diff = formatPatch(result.filePath, created, hunks)
+      return [{ filePath: result.filePath, action: created ? 'create' : 'update', tool, diff }]
+    }
     const before = created ? '' : result.originalFile
     const after = 'content' in result ? result.content : typeof before === 'string'
       ? result.replaceAll
         ? before.split(result.oldString).join(result.newString)
         : before.replace(result.oldString, () => result.newString)
       : null
-    const hunks = result.structuredPatch
-    if (!created && (!Array.isArray(hunks) || hunks.length === 0)
-      && typeof before === 'string' && before === after) return []
-    const diff = Array.isArray(hunks) && hunks.length > 0
-      ? formatPatch(result.filePath, created, hunks)
-      : typeof before === 'string' && typeof after === 'string'
-        ? fullDiff(result.filePath, created, before, after)
-        : '文件已修改，但工具未提供可用的 diff 或完整修改前内容。'
+    if (!created && typeof before === 'string' && before === after) return []
+    const diff = typeof before === 'string' && typeof after === 'string'
+      ? fullDiff(result.filePath, created, before, after)
+      : '文件已修改，但工具未提供可用的 diff 或完整修改前内容。'
     return [{ filePath: result.filePath, action: created ? 'create' : 'update', tool, diff }]
   }
 
@@ -163,7 +160,13 @@ const diffRuns = (text: string) => {
   const runs: { style: DiffStyle; text: string }[] = []
   let inHunk = false
   let filePathNext = false
-  for (const [index, line] of text.split(/\r?\n/).entries()) {
+  const source = text.replaceAll('\r\n', '\n')
+  let runStart = 0
+  let runStyle: DiffStyle = 'plain'
+  let start = 0
+  while (true) {
+    const end = source.indexOf('\n', start)
+    const line = source.slice(start, end === -1 ? source.length : end)
     let style: DiffStyle = 'plain'
     if (/^── code #\d+ ── /.test(line)) {
       style = 'record'
@@ -182,31 +185,75 @@ const diffRuns = (text: string) => {
       style = 'file'
     }
 
-    // 相邻同样式的行合并，避免大 diff 为每行创建一个渲染节点。
-    const content = (index === 0 ? '' : '\n') + line
-    const previous = runs[runs.length - 1]
-    if (previous?.style === style) previous.text += content
-    else runs.push({ style, text: content })
+    // 仅在样式变化时切出整段，换行符归入下一行。
+    if (start > 0 && style !== runStyle) {
+      runs.push({ style: runStyle, text: source.slice(runStart, start - 1) })
+      runStart = start - 1
+    }
+    runStyle = style
+    if (end === -1) break
+    start = end + 1
   }
+  runs.push({ style: runStyle, text: source.slice(runStart) })
   return runs
 }
 
+const trimNewlines = (text: string) => {
+  let end = text.length
+  while (end > 0 && text[end - 1] === '\n') end--
+  return text.slice(0, end)
+}
+
 // 标题另计；正文最多五行，省略提示也放在第五行内。
+class ThoughtPreview {
+  text = ''
+  hasContent = false
+  private lines = 1
+  private breaks = 0
+  private endedWithCR = false
+
+  append(chunk: string) {
+    if (!chunk) return
+    if (!this.hasContent) this.hasContent = /\S/.test(chunk)
+    if (this.lines > THOUGHT_LINE_LIMIT) return
+
+    // 跨分片的 CRLF 只算一次。末尾换行等到后面出现正文再计入行数。
+    let start = this.endedWithCR && chunk.startsWith('\n') ? 1 : 0
+    this.endedWithCR = chunk.endsWith('\r')
+    const newline = /\r\n?|[\n\u2028\u2029]/g
+    newline.lastIndex = start
+    while (start < chunk.length) {
+      const match = newline.exec(chunk)
+      const end = match?.index ?? chunk.length
+      if (end > start) {
+        const remaining = THOUGHT_LINE_LIMIT - this.lines
+        this.text += '\n'.repeat(Math.min(remaining, this.breaks))
+        this.lines += this.breaks
+        if (this.lines > THOUGHT_LINE_LIMIT) {
+          this.text += ' …（后续省略）'
+          return
+        }
+        this.breaks = 0
+        this.text += chunk.slice(start, end)
+      }
+      if (!match) break
+      if (this.text !== '') this.breaks++
+      start = newline.lastIndex
+    }
+  }
+}
+
 const limitThought = (text: string) => {
-  const lines = text.replace(/\r\n?|\u2028|\u2029/g, '\n')
-    .replace(/^\n+|\n+$/g, '').split('\n')
-  if (lines.length <= THOUGHT_LINE_LIMIT) return lines.join('\n')
-  const kept = lines.slice(0, THOUGHT_LINE_LIMIT)
-  kept[THOUGHT_LINE_LIMIT - 1] += ' …（后续省略）'
-  return kept.join('\n')
+  const preview = new ThoughtPreview()
+  preview.append(text)
+  return preview.text
 }
 
 const showThought = async ($: EngineInterface, kind: LiveThought['kind'], text: string, agentId?: string) => {
-  if (text.trim() === '' || (parseMode((await read($, mode)) ?? '') ?? configured) !== 'hidden') return
-  const visible = limitThought(text)
+  if ((parseMode((await read($, mode)) ?? '') ?? configured) !== 'hidden') return
   await update($, liveThought, (previous) =>
-    previous?.kind === kind && previous.agentId === agentId && previous.text === visible
-      ? previous : { kind, text: visible, ...(agentId === undefined ? {} : { agentId }) })
+    previous?.kind === kind && previous.agentId === agentId && previous.text === text
+      ? previous : { kind, text, ...(agentId === undefined ? {} : { agentId }) })
 }
 
 // 尚未跟随工具调用的正文是最终回答候选，结束/切换模式时恢复其原生显示。
@@ -245,7 +292,7 @@ const storeThoughts = async (
   kind: StoredThought['kind'],
   texts: string[],
 ) => {
-  const entries = texts.filter((text) => text.trim() !== '').map(limitThought)
+  const entries = texts.filter((text) => /\S/.test(text))
   if (entries.length === 0) return
   try {
     if ((parseMode((await read($, mode)) ?? '') ?? configured) !== 'hidden') return
@@ -350,7 +397,7 @@ export const register: Register = (on, options) => {
       ].filter(Boolean).join('，')
       // 纯文本输出也保留块间空行：think 前一行，code 前两行。
       const content = records.map((entry) =>
-        `${entry.kind === 'code' ? '\n\n\n' : '\n\n'}${entry.text.replace(/\n+$/, '')}`,
+        `${entry.kind === 'code' ? '\n\n\n' : '\n\n'}${trimNewlines(entry.text)}`,
       ).join('')
       return { text: `show-mode 最近的记录（${counts}；每类最多 ${limit} 条）：${content}` }
     }
@@ -388,11 +435,11 @@ export const register: Register = (on, options) => {
   // view / view code / view think / view all 共用无缩进的布局和块间空白。
   // 用原生 Text 着色；命令输出的存档和复制内容不包含 ANSI 控制字符。
   on('ui.render', { component: 'CommandOutput' }, async ($, e, next) => {
+    if (e.props.command !== 'show-mode' || e.props.isErrored) return next(e)
     const arg = e.props.args.trim().toLowerCase()
     const isView = arg === 'view'
       || (arg.startsWith('view ') && ['code', 'think', 'all'].includes(arg.slice(4).trim()))
-    if (e.props.command !== 'show-mode' || e.props.isErrored
-      || !isView
+    if (!isView
       || !/(?:^|\n)── (?:code|think) #\d+ ── /.test(e.props.text)) return next(e)
 
     // 每条记录分别渲染，思考正文中的 + / - 不参与 diff 着色。
@@ -403,7 +450,7 @@ export const register: Register = (on, options) => {
     return <Box flexDirection="column" marginLeft={0} paddingLeft={0}>
       {sections.map((value, index) => {
         // 分隔空行交给 Box 的 marginTop，避免 Markdown 吞掉它们。
-        const section = value.replace(/\n+$/, '')
+        const section = trimNewlines(value)
         if (/^── code #\d+ ── /.test(section)) {
           return <Box key={String(index)} flexDirection="column" marginTop={2} paddingLeft={0}>
             <Text wrap="wrap">{diffRuns(section).map((run, runIndex) =>
@@ -453,7 +500,8 @@ export const register: Register = (on, options) => {
       .join('\n\n')
     if (text.trim() !== '') {
       const rows = pending.get(key) ?? new Map<string, string>()
-      rows.set(e.uuid, text)
+      const visible = limitThought(text)
+      rows.set(e.uuid, visible)
       pending.set(key, rows)
       // append 落盘前就隐藏候选行，避免先显示一遍、工具开始后再消失。
       await update($, processRows, (known) => {
@@ -461,7 +509,7 @@ export const register: Register = (on, options) => {
         for (const id of Object.keys(marked).slice(0, -ROW_LIMIT)) delete marked[id]
         return marked
       })
-      await showThought($, 'narration', text, e.agentId)
+      await showThought($, 'narration', visible, e.agentId)
     }
     if (e.message.content.some((block) => block.type === 'tool_use')) {
       await markProcess($, e.agentId)
@@ -476,7 +524,7 @@ export const register: Register = (on, options) => {
     if (current === 'hidden') {
       try {
         // 在执行前记录调用，保留嵌套技能/工具的发起顺序。
-        await storeThoughts($, e.tool === 'Skill' ? 'skill' : 'tool', [formatToolCall(e)])
+        await storeThoughts($, e.tool === 'Skill' ? 'skill' : 'tool', [limitThought(formatToolCall(e))])
       } catch {
         $.ui.log(`show-mode：无法记录 ${e.tool} 调用`, { to: 'debug' })
       }
@@ -508,7 +556,7 @@ export const register: Register = (on, options) => {
   // text/tool/input/engine/stop 全部按原顺序透传；签名思考仍由引擎保存。
   on('turn.step', async function* ($, e, next) {
     stats.fires += 1
-    const blocks = new Map<number, string>()
+    const blocks = new Map<number, ThoughtPreview>()
     try {
       for await (const c of next(e)) {
         stats.chunks += 1
@@ -516,9 +564,13 @@ export const register: Register = (on, options) => {
         if (c.kind === 'thinking') {
           const current = parseMode((await read($, mode)) ?? '') ?? configured
           if (current === 'hidden') {
-            const text = (blocks.get(c.index) ?? '') + c.text
-            blocks.set(c.index, text)
-            await showThought($, 'thinking', text, e.agentId)
+            let block = blocks.get(c.index)
+            if (!block) {
+              block = new ThoughtPreview()
+              blocks.set(c.index, block)
+            }
+            block.append(c.text)
+            if (block.hasContent) await showThought($, 'thinking', block.text, e.agentId)
           } else {
             yield c
           }
@@ -528,7 +580,7 @@ export const register: Register = (on, options) => {
       }
     } finally {
       // 流中断时也保留已收到的思考；保存前再次检查模式。
-      await storeThoughts($, 'thinking', [...blocks.values()])
+      await storeThoughts($, 'thinking', [...blocks.values()].filter(b => b.hasContent).map(b => b.text))
     }
   })
 
@@ -600,9 +652,10 @@ export const register: Register = (on, options) => {
   // 思考正文与原生状态行放在同一列，状态行始终在思考正文之后。
   on('ui.render', { component: 'Spinner' }, async ($, e, next) => {
     const current = parseMode((await read($, mode)) ?? '') ?? configured
+    if (current !== 'hidden') return next(e)
     const visible = await read($, liveThought)
     const status = await next(e)
-    if (current !== 'hidden' || !visible) return status
+    if (!visible) return status
     const { Box, Text } = $.ui.resolve(e)
     return <Box flexDirection="column" paddingLeft={0} marginTop={1}>
       {visible.text.split('\n').map((line, index) =>

@@ -5,7 +5,7 @@ export type OutputLine = OutputRun[]
 
 export const OUTPUT_LIMIT = 50_000
 export const OUTPUT_LINE_LIMIT = 200
-const RUN_LIMIT = 4_000
+export const RUN_LIMIT = 4_000
 const ANSI_COLORS = [
   'black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white',
   'gray', 'redBright', 'greenBright', 'yellowBright', 'blueBright', 'magentaBright', 'cyanBright', 'whiteBright',
@@ -65,10 +65,24 @@ const applyStyle = (style: TextProps, sequence: string) => {
   }
 }
 
+// 与原来的 JSON 比较保持相同的属性顺序，避免改变相邻片段的合并边界。
+const sameStyle = (a: TextProps, b: TextProps) => {
+  if (a.color !== b.color || a.backgroundColor !== b.backgroundColor) return false
+  const keys = Object.keys(a) as (keyof TextProps)[]
+  const other = Object.keys(b)
+  if (keys.length !== other.length) return false
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!
+    if (key !== other[i] || a[key] !== b[key]) return false
+  }
+  return true
+}
+
 export const parseOutput = (text: string) => {
   // 先限制原始数据，再移除光标移动、OSC 等控制序列；颜色在 Text 上渲染。
   const rawLimit = OUTPUT_LIMIT * 8
-  const source = text.slice(0, rawLimit)
+  const raw = text.slice(0, rawLimit)
+  const source = !/[\x00-\x09\x0b-\x1f\x7f\u2028\u2029]/.test(raw) ? raw : raw
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
     .replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|[ -/]*[@-~])/g,
       sequence => /^\x1b\[[\d;]*m$/.test(sequence) ? sequence : '')
@@ -83,29 +97,31 @@ export const parseOutput = (text: string) => {
   let truncated = text.length > rawLimit
 
   const append = (value: string) => {
-    const parts = value.split('\n')
-    for (const [index, part] of parts.entries()) {
-      if (index > 0) {
-        if (lines.length >= OUTPUT_LINE_LIMIT || length >= OUTPUT_LIMIT) {
-          truncated = true
-          return false
-        }
-        lines.push([])
-        length += 1
-      }
+    let start = 0
+    while (start < value.length) {
+      const newline = value.indexOf('\n', start)
+      const end = newline < 0 ? value.length : newline
       const remaining = OUTPUT_LIMIT - length
-      let piece = part.slice(0, remaining)
+      let piece = value.slice(start, Math.min(end, start + remaining))
       // 不在 UTF-16 代理对中间截断。
-      if (piece.length < part.length && /[\uD800-\uDBFF]$/.test(piece)) piece = piece.slice(0, -1)
+      if (piece.length < end - start && /[\uD800-\uDBFF]$/.test(piece)) piece = piece.slice(0, -1)
       if (piece !== '') {
         const line = lines[lines.length - 1]!
-        const nextStyle = runs < RUN_LIMIT ? { ...style } : {}
+        const nextStyle = runs < RUN_LIMIT ? style : {}
         const previous = line[line.length - 1]
-        if (previous && JSON.stringify(previous.style) === JSON.stringify(nextStyle)) previous.text += piece
-        else { line.push({ text: piece, style: nextStyle }); runs += 1 }
+        if (previous && sameStyle(previous.style, nextStyle)) previous.text += piece
+        else { line.push({ text: piece, style: { ...nextStyle } }); runs += 1 }
         length += piece.length
       }
-      if (piece.length < part.length) { truncated = true; return false }
+      if (piece.length < end - start) { truncated = true; return false }
+      if (newline < 0) break
+      if (lines.length >= OUTPUT_LINE_LIMIT || length >= OUTPUT_LIMIT) {
+        truncated = true
+        return false
+      }
+      lines.push([])
+      length += 1
+      start = newline + 1
     }
     return true
   }
@@ -137,12 +153,16 @@ const colorCodes = (color: string | undefined, background: boolean) => {
 // 本地存档带颜色，后续重绘/插件重载无需依赖内存中的历史。
 export const serializeOutput = (lines: OutputLine[]) => {
   return lines.map(line => line.map(run => {
-    const codes = [
-      ...(run.style.bold ? [1] : []), ...(run.style.dimColor ? [2] : []),
-      ...(run.style.italic ? [3] : []), ...(run.style.underline ? [4] : []),
-      ...(run.style.inverse ? [7] : []), ...(run.style.strikethrough ? [9] : []),
-      ...colorCodes(run.style.color, false), ...colorCodes(run.style.backgroundColor, true),
-    ]
+    const { style } = run
+    const codes: number[] = []
+    if (style.bold) codes.push(1)
+    if (style.dimColor) codes.push(2)
+    if (style.italic) codes.push(3)
+    if (style.underline) codes.push(4)
+    if (style.inverse) codes.push(7)
+    if (style.strikethrough) codes.push(9)
+    if (style.color !== undefined) codes.push(...colorCodes(style.color, false))
+    if (style.backgroundColor !== undefined) codes.push(...colorCodes(style.backgroundColor, true))
     return codes.length === 0 ? run.text : `\x1b[${codes.join(';')}m${run.text}\x1b[0m`
   }).join('')).join('\n')
 }
@@ -154,7 +174,9 @@ export const renderOutput = (elements: Pick<Elements['terminal'], 'Box' | 'Text'
     children: lines.map(line => Text({
       wrap: 'wrap',
       children: line.length === 0 ? [' '] : line.flatMap(run =>
-        (run.text.match(/.{1,4000}/gu) ?? []).map(piece => Text({ ...run.style, children: piece }))),
+        run.text.length <= 4000
+          ? Text({ ...run.style, children: run.text })
+          : (run.text.match(/.{1,4000}/gu) ?? []).map(piece => Text({ ...run.style, children: piece }))),
     })),
   })
 }
